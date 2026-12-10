@@ -1,11 +1,17 @@
 import { useState, useEffect, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { Plus, Check, Square } from 'lucide-react'
+import { Plus, Check, Square, Play, Pause, PictureInPicture2 } from 'lucide-react'
 import HudPanel from '../components/HudPanel'
 import MiniConfetti from '../components/MiniConfetti'
+import MusicPanel from '../components/MusicPanel'
+import MiniTimer from '../components/MiniTimer'
+import { useMusic } from '../lib/musicContext'
+import { useDocumentPip } from '../hooks/useDocumentPip'
+
+const fmtTime = (s) => `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
 
 // 6. FOCUS SCREEN
-export default function FocusScreen({ mood, duration, questions, currentQuestionIndex, completedQuestions, onAddQuestion, onCompleteQuestion, onComplete }) {
+export default function FocusScreen({ project, mood, duration, questions, currentQuestionIndex, completedQuestions, onAddQuestion, onCompleteQuestion, onComplete }) {
   const [timeLeft, setTimeLeft] = useState(duration)
   const [showAddQuestion, setShowAddQuestion] = useState(false)
   const [newQuestion, setNewQuestion] = useState('')
@@ -13,38 +19,56 @@ export default function FocusScreen({ mood, duration, questions, currentQuestion
   const [inboxText, setInboxText] = useState('')
   const [inboxItems, setInboxItems] = useState([])
   const [showConfetti, setShowConfetti] = useState(false)
-  const [bgAudio, setBgAudio] = useState("")
-  const audioRef = useRef(null)
+  const [paused, setPaused] = useState(false)
   const endTimeRef = useRef(Date.now() + duration * 1000)
+  const pausedLeftRef = useRef(null)
   const isCompletingRef = useRef(false)
+  const music = useMusic()
+  const { supported: pipOk, pip, open: openPip, close: closePip } = useDocumentPip()
 
+  // Temporizador basado en tiempo absoluto. Con la mini ventana abierta, el reloj corre
+  // en ella (está visible, así el navegador no lo frena aunque la pestaña quede oculta).
   useEffect(() => {
-    if (audioRef.current) {
-      if (bgAudio) {
-        audioRef.current.src = bgAudio
-        audioRef.current.volume = 0.4
-        audioRef.current.play().catch(e => console.log('Audio play error:', e))
-      } else {
-        audioRef.current.pause()
-      }
+    if (paused) return
+    const host = pip || window
+    const tick = () => setTimeLeft(Math.max(0, Math.ceil((endTimeRef.current - Date.now()) / 1000)))
+    tick()
+    const timer = host.setInterval(tick, 1000)
+    return () => host.clearInterval(timer)
+  }, [paused, pip])
+
+  const togglePause = () => {
+    if (paused) {
+      endTimeRef.current = Date.now() + (pausedLeftRef.current ?? timeLeft) * 1000
+      pausedLeftRef.current = null
+      setPaused(false)
+    } else {
+      pausedLeftRef.current = Math.max(0, Math.ceil((endTimeRef.current - Date.now()) / 1000))
+      setTimeLeft(pausedLeftRef.current)
+      setPaused(true)
     }
-  }, [bgAudio])
+  }
 
-  // Temporizador basado en tiempo absoluto
+  // La música se detiene al cerrar el bloque (el descanso es para desconectar)
+  useEffect(() => () => music?.pause(), [music?.pause]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Tiempo en la pestaña y en el ícono de la app instalada
   useEffect(() => {
-    const timer = setInterval(() => {
-      const remaining = Math.max(0, Math.ceil((endTimeRef.current - Date.now()) / 1000))
-      setTimeLeft(remaining)
-      if (remaining <= 0) clearInterval(timer)
-    }, 1000)
-    return () => clearInterval(timer)
+    const prev = document.title
+    return () => { document.title = prev; navigator.clearAppBadge?.().catch?.(() => {}) }
   }, [])
+  useEffect(() => {
+    document.title = `${paused ? '⏸' : '▶'} ${fmtTime(timeLeft)} · ${project?.name || 'Enfoque'}`
+  }, [timeLeft, paused, project?.name])
+  const badgeMin = Math.ceil(timeLeft / 60)
+  useEffect(() => { navigator.setAppBadge?.(badgeMin).catch?.(() => {}) }, [badgeMin])
 
   // Cerrar el bloque (por tiempo o porque tú lo decides). Guarda los minutos reales.
   const finish = () => {
     if (isCompletingRef.current) return
     isCompletingRef.current = true
-    const remaining = Math.max(0, Math.ceil((endTimeRef.current - Date.now()) / 1000))
+    const remaining = paused ? (pausedLeftRef.current ?? timeLeft) : Math.max(0, Math.ceil((endTimeRef.current - Date.now()) / 1000))
+    closePip()
     onComplete({
       duration: duration - remaining,
       questionsAnswered: completedQuestions.length,
@@ -86,6 +110,29 @@ export default function FocusScreen({ mood, duration, questions, currentQuestion
     }
   }
 
+  const openMini = () => openPip({ width: 340, height: 150 })
+
+  // Atajos: Espacio pausa · D distracción · Q pregunta · M mini ventana
+  const keysRef = useRef(null)
+  useEffect(() => {
+    keysRef.current = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return
+      const tag = e.target?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return
+      if (showAddQuestion || showInbox) return
+      const k = e.key.toLowerCase()
+      if (k === ' ') { e.preventDefault(); togglePause() }
+      else if (k === 'd') { e.preventDefault(); setShowInbox(true) }
+      else if (k === 'q') { e.preventDefault(); setShowAddQuestion(true) }
+      else if (k === 'm' && pipOk) { e.preventDefault(); pip ? closePip() : openMini() }
+    }
+  })
+  useEffect(() => {
+    const h = (e) => keysRef.current?.(e)
+    window.addEventListener('keydown', h)
+    return () => window.removeEventListener('keydown', h)
+  }, [])
+
   const handleAddInbox = (e) => {
     e.preventDefault();
     if (inboxText.trim()) {
@@ -103,7 +150,19 @@ export default function FocusScreen({ mood, duration, questions, currentQuestion
       className="min-h-screen w-full flex flex-col"
       style={{ background: 'var(--bg)', fontFamily: "'Rajdhani', sans-serif" }}
     >
-      <audio ref={audioRef} loop playsInline />
+      <MiniTimer
+        pip={pip}
+        timeLeft={timeLeft}
+        duration={duration}
+        paused={paused}
+        onTogglePause={togglePause}
+        project={project}
+        question={questions[currentQuestionIndex]}
+        onDistraction={(t) => setInboxItems(prev => [...prev, t])}
+        onComplete={handleCompleteQuestion}
+        completeDisabled={completedQuestions.includes(currentQuestionIndex)}
+        onExpand={closePip}
+      />
       {showConfetti && <MiniConfetti />}
 
       {/* Scanline overlay */}
@@ -115,7 +174,7 @@ export default function FocusScreen({ mood, duration, questions, currentQuestion
       }} />
 
       {/* Header */}
-      <div className="flex items-center justify-between px-4 h-[44px] shrink-0 border-b border-orange-500/10 z-10"
+      <div className="flex items-center justify-between px-4 h-[44px] shrink-0 border-b border-orange-500/10 relative z-30"
         style={{ background: 'rgba(var(--accent-rgb),0.03)' }}>
         <div className="flex items-center gap-2">
           <div className="w-5 h-5 rounded" style={{
@@ -130,21 +189,18 @@ export default function FocusScreen({ mood, duration, questions, currentQuestion
           </div>
         </div>
         <div className="flex items-center gap-2 relative">
-          {/* Selector de ruido blanco en modo HUD */}
-          <div className="relative">
-            <select
-              className="bg-neutral-950/85 text-[10px] py-1 px-3 rounded-none text-orange-400 focus:outline-none border border-orange-500/30 appearance-none text-center cursor-pointer hover:border-orange-500/60 transition-colors uppercase"
-              style={{ fontFamily: "'Share Tech Mono', monospace", letterSpacing: '0.08em' }}
-              value={bgAudio}
-              onChange={(e) => setBgAudio(e.target.value)}
-              title="Ruido de fondo"
+          <MusicPanel />
+          {pipOk && (
+            <button
+              onClick={() => (pip ? closePip() : openMini())}
+              className="p-1.5 border transition-colors"
+              style={{ clipPath: 'polygon(5px 0%, 100% 0%, 100% calc(100% - 5px), calc(100% - 5px) 100%, 0% 100%, 0% 5px)', borderColor: pip ? 'var(--accent)' : 'rgba(var(--accent-rgb),0.3)', color: 'var(--accent)', background: pip ? 'rgba(var(--accent-rgb),0.12)' : 'transparent' }}
+              aria-label={pip ? 'Cerrar mini ventana' : 'Minimizar a mini ventana'}
+              title="Mini ventana flotante (M)"
             >
-              <option value="">🔇 SILENCIO</option>
-              <option value="https://cdn.pixabay.com/download/audio/2022/05/27/audio_1808fbf07a.mp3">🎧 LOFI</option>
-              <option value="https://actions.google.com/sounds/v1/weather/rain_heavy_loud.ogg">🌧️ LLUVIA</option>
-              <option value="https://actions.google.com/sounds/v1/water/waterfall_medium.ogg">🌊 MARRÓN</option>
-            </select>
-          </div>
+              <PictureInPicture2 size={14} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -152,7 +208,8 @@ export default function FocusScreen({ mood, duration, questions, currentQuestion
       <div className="flex-1 flex flex-col items-center justify-center px-6 py-6 z-10">
         
         {/* Circular Timer Dial */}
-        <div className="relative my-4 flex items-center justify-center" style={{ width: 256, height: 256 }}>
+        <button type="button" onClick={togglePause} aria-label={paused ? 'Reanudar' : 'Pausar'} title="Pausar / reanudar (Espacio)"
+          className="relative my-4 flex items-center justify-center group" style={{ width: 256, height: 256, opacity: paused ? 0.65 : 1, transition: 'opacity .2s' }}>
           <svg viewBox="0 0 256 256" className="absolute inset-0 w-full h-full"
             style={{ filter: 'drop-shadow(0 0 4px rgba(var(--accent-rgb),0.2))' }}>
             {/* Outer glow ring */}
@@ -200,11 +257,12 @@ export default function FocusScreen({ mood, duration, questions, currentQuestion
               }}>
               {String(minutes).padStart(2, '0')}:{String(seconds).padStart(2, '0')}
             </span>
-            <span className="hud-label text-[8px] mt-1" style={{ color: 'rgba(var(--accent-rgb),0.4)', letterSpacing: '0.15em' }}>
-              // TIME_REMAINING
+            <span className="hud-label text-[8px] mt-1 flex items-center gap-1" style={{ color: 'rgba(var(--accent-rgb),0.5)', letterSpacing: '0.15em' }}>
+              {paused ? <><Play size={9} /> EN PAUSA · TOCA PARA SEGUIR</> : <><Pause size={9} className="opacity-0 group-hover:opacity-100 transition-opacity" /> // TIME_REMAINING</>}
             </span>
           </div>
-        </div>
+        </button>
+        {pip && <p className="hud-label text-[9px] -mt-2 mb-2" style={{ color: 'rgba(var(--accent-rgb),0.5)' }}>// MINI VENTANA ACTIVA</p>}
 
         {/* Current Question Styled as HudPanel */}
         <HudPanel title="OBJETIVO_DE_ENFOQUE" mod="DW-T02" id="0048-Q" dotStatus="active" className="w-full max-w-sm mb-6">
@@ -304,6 +362,11 @@ export default function FocusScreen({ mood, duration, questions, currentQuestion
             >
               <Square size={10} /> Terminar bloque ahora
             </button>
+          )}
+          {!allDone && (
+            <p className="self-center hidden md:block text-[9px] font-mono uppercase tracking-widest text-gray-700">
+              Espacio pausa · D distracción · Q pregunta{pipOk ? ' · M mini ventana' : ''}
+            </p>
           )}
         </div>
       </div>

@@ -568,6 +568,7 @@ function App() {
             {screen === 'focus' && (
               <FocusScreen
                 key="focus"
+                project={activeProject}
                 mood={mood}
                 duration={focusTime}
                 questions={questions}
